@@ -1107,29 +1107,25 @@ fn build_literal(
         #[cfg(feature = "sparql-12")]
         if let Some(direction) = direction {
             if let Some(datatype) = datatype {
-                if datatype.as_ref() != rdf::DIR_LANG_STRING {
+                if datatype != rdf::DIR_LANG_STRING {
                     return Err(QueryResultsSyntaxError::msg(format!(
                         "its:dir value '{direction}' provided with the datatype {datatype}"
                     )));
                 }
             }
-            return Literal::new_directional_language_tagged_literal(
-                value,
-                lang.clone(),
-                direction,
-            )
-            .map_err(|e| {
-                QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
-            });
+            return Literal::new_directional_language_tagged(value, lang.clone(), direction)
+                .map_err(|e| {
+                    QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
+                });
         }
         if let Some(datatype) = datatype {
-            if datatype.as_ref() != rdf::LANG_STRING {
+            if datatype != rdf::LANG_STRING {
                 return Err(QueryResultsSyntaxError::msg(format!(
                     "xml:lang value '{lang}' provided with the datatype {datatype}"
                 )));
             }
         }
-        Literal::new_language_tagged_literal(value, lang.clone()).map_err(|e| {
+        Literal::new_language_tagged(value, lang.clone()).map_err(|e| {
             QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
         })
     } else {
@@ -1139,11 +1135,12 @@ fn build_literal(
                 "its:dir can only be present alongside xml:lang",
             ));
         }
-        Ok(if let Some(datatype) = datatype {
-            Literal::new_typed_literal(value, datatype)
+        if let Some(datatype) = datatype {
+            Literal::new_typed(value, datatype)
+                .map_err(|e| QueryResultsSyntaxError::msg(e.to_string()))
         } else {
-            Literal::new_simple_literal(value)
-        })
+            Ok(value.into())
+        }
     }
 }
 

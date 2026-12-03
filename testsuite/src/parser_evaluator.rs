@@ -1,17 +1,17 @@
 use crate::evaluator::TestEvaluator;
 use crate::files::{guess_rdf_format, load_dataset, load_n3, read_file, read_file_to_string};
 use crate::manifest::Test;
-use crate::report::{dataset_diff, format_diff};
+use crate::report::{format_diff, rdf_diff};
 use crate::vocab::jld;
 use anyhow::{Context, Result, bail, ensure};
 use json_event_parser::{JsonEvent, SliceJsonParser};
 use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
-use oxigraph::model::graph::CanonicalizationAlgorithm;
 use oxigraph::model::{BlankNode, Dataset, Quad, Term};
 use oxjsonld::{
     JsonLdParser, JsonLdProcessingMode, JsonLdProfile, JsonLdProfileSet, JsonLdRemoteDocument,
     JsonLdSyntaxError,
 };
+use oxrdfcanon::CanonicalizationProcessor;
 use oxstr::OxString;
 use oxttl::n3::{N3Quad, N3Term};
 use std::collections::HashMap;
@@ -103,12 +103,29 @@ pub fn register_parser_tests(evaluator: &mut TestEvaluator) {
         |t| evaluate_eval_test(t, RdfFormat::Turtle, true, false),
     );
     evaluator.register(
+        "https://github.com/oxigraph/oxigraph/tests#TestTriGRecovery",
+        |t| evaluate_eval_test(t, RdfFormat::TriG, true, false),
+    );
+    evaluator.register(
         "https://github.com/oxigraph/oxigraph/tests#TestN3Recovery",
         |t| evaluate_n3_eval_test(t, true),
     );
     evaluator.register(
         "https://github.com/oxigraph/oxigraph/tests#TestUncheckedTurtle",
         |t| evaluate_eval_test(t, RdfFormat::Turtle, true, true),
+    );
+    evaluator.register(
+        "https://github.com/oxigraph/oxigraph/tests#TestUncheckedJsonLd",
+        |t| {
+            evaluate_eval_test(
+                t,
+                RdfFormat::JsonLd {
+                    profile: JsonLdProfileSet::empty(),
+                },
+                false,
+                true,
+            )
+        },
     );
 }
 
@@ -162,24 +179,29 @@ fn evaluate_eval_test(
     lenient: bool,
 ) -> Result<()> {
     let action = test.action.as_deref().context("No action found")?;
-    let mut actual_dataset = load_dataset(action, format, ignore_errors, lenient)
+    let actual_dataset = load_dataset(action, format, ignore_errors, lenient)
         .with_context(|| format!("Parse error on file {action}"))?;
-    actual_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    let processor = CanonicalizationProcessor::default();
+    let actual_dataset = processor
+        .canonicalize_dataset(actual_dataset)
+        .collect::<Dataset>();
     let results = test.result.as_ref().context("No tests result found")?;
-    let mut expected_dataset = load_dataset(results, guess_rdf_format(results)?, false, lenient)
+    let expected_dataset = load_dataset(results, guess_rdf_format(results)?, false, lenient)
         .with_context(|| format!("Parse error on file {results}"))?;
-    expected_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    let expected_dataset = processor
+        .canonicalize_dataset(expected_dataset)
+        .collect::<Dataset>();
     ensure!(
         expected_dataset == actual_dataset,
         "The two files are not isomorphic. Diff:\n{}",
-        dataset_diff(&expected_dataset, &actual_dataset)
+        rdf_diff(expected_dataset, actual_dataset, "quads")
     );
     Ok(())
 }
 
 fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
     let mut profile = JsonLdProfileSet::empty();
-    if test.kinds.iter().any(|t| t.as_ref() == jld::STREAM_TEST) {
+    if test.kinds.contains(&jld::STREAM_TEST) {
         profile |= JsonLdProfile::Streaming;
     }
     let mut processing_mode = JsonLdProcessingMode::JsonLd1_1;
@@ -199,30 +221,27 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
             None
         }
     });
-    if test
-        .kinds
-        .iter()
-        .any(|t| t.as_ref() == jld::POSITIVE_EVALUATION_TEST)
-    {
+    if test.kinds.contains(&jld::POSITIVE_EVALUATION_TEST) {
         let action = test.action.as_deref().context("No action found")?;
-        let mut actual_dataset = parse_json_ld(action, profile, processing_mode, base_url)?
+        let actual_dataset = parse_json_ld(action, profile, processing_mode, base_url)?
             .with_context(|| format!("Parse error on file {action}"))?;
-        actual_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+        let processor = CanonicalizationProcessor::default();
+        let actual_dataset = processor
+            .canonicalize_dataset(actual_dataset)
+            .collect::<Dataset>();
         let results = test.result.as_ref().context("No tests result found")?;
-        let mut expected_dataset = load_dataset(results, guess_rdf_format(results)?, false, false)
+        let expected_dataset = load_dataset(results, guess_rdf_format(results)?, false, false)
             .with_context(|| format!("Parse error on file {results}"))?;
-        expected_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+        let expected_dataset = processor
+            .canonicalize_dataset(expected_dataset)
+            .collect::<Dataset>();
         ensure!(
             expected_dataset == actual_dataset,
             "The two files are not isomorphic. Diff:\n{}",
-            dataset_diff(&expected_dataset, &actual_dataset)
+            rdf_diff(expected_dataset, actual_dataset, "quads")
         );
         Ok(())
-    } else if test
-        .kinds
-        .iter()
-        .any(|t| t.as_ref() == jld::NEGATIVE_EVALUATION_TEST)
-    {
+    } else if test.kinds.contains(&jld::NEGATIVE_EVALUATION_TEST) {
         let action = test.action.as_deref().context("No action found")?;
         let result = parse_json_ld(action, profile, processing_mode, base_url)?;
         ensure!(
@@ -239,11 +258,7 @@ fn evaluate_jsonld_to_rdf_test(test: &Test) -> Result<()> {
             test.result,
         );
         Ok(())
-    } else if test
-        .kinds
-        .iter()
-        .any(|t| t.as_ref() == jld::POSITIVE_SYNTAX_TEST)
-    {
+    } else if test.kinds.contains(&jld::POSITIVE_SYNTAX_TEST) {
         let action = test.action.as_deref().context("No action found")?;
         parse_json_ld(action, profile, processing_mode, base_url)?
             .with_context(|| format!("Parse error on file {action}"))?;
@@ -279,19 +294,24 @@ fn evaluate_jsonld_from_rdf_test(test: &Test) -> Result<()> {
 
 fn evaluate_n3_eval_test(test: &Test, ignore_errors: bool) -> Result<()> {
     let action = test.action.as_deref().context("No action found")?;
-    let mut actual_dataset = n3_to_dataset(
+    let actual_dataset = n3_to_dataset(
         load_n3(action, ignore_errors).with_context(|| format!("Parse error on file {action}"))?,
     );
-    actual_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    let processor = CanonicalizationProcessor::default();
+    let actual_dataset = processor
+        .canonicalize_dataset(actual_dataset)
+        .collect::<Dataset>();
     let results = test.result.as_ref().context("No tests result found")?;
-    let mut expected_dataset = n3_to_dataset(
+    let expected_dataset = n3_to_dataset(
         load_n3(results, false).with_context(|| format!("Parse error on file {results}"))?,
     );
-    expected_dataset.canonicalize(CanonicalizationAlgorithm::Unstable);
+    let expected_dataset = processor
+        .canonicalize_dataset(expected_dataset)
+        .collect::<Dataset>();
     ensure!(
         expected_dataset == actual_dataset,
         "The two files are not isomorphic. Diff:\n{}",
-        dataset_diff(&expected_dataset, &actual_dataset)
+        rdf_diff(expected_dataset, actual_dataset, "quads")
     );
     Ok(())
 }
@@ -379,9 +399,8 @@ fn are_json_equals(left: &str, right: &str) -> Result<bool> {
     fn json_to_node(data: &str) -> Result<JsonNode> {
         let mut stack = Vec::new();
         let mut current_keys = Vec::new();
-        let mut parser = SliceJsonParser::new(data.as_bytes());
-        loop {
-            if let Some(node) = match parser.parse_next()? {
+        for event in SliceJsonParser::new(data.as_bytes()) {
+            if let Some(node) = match event? {
                 JsonEvent::String(s) => Some(JsonNode::String(s.into())),
                 JsonEvent::Number(n) => Some(JsonNode::Number(n.into())),
                 JsonEvent::Boolean(b) => Some(JsonNode::Boolean(b)),
@@ -399,7 +418,6 @@ fn are_json_equals(left: &str, right: &str) -> Result<bool> {
                     current_keys.push(key.into());
                     None
                 }
-                JsonEvent::Eof => None,
             } {
                 match stack.pop() {
                     Some(JsonNode::Array(mut l)) => {
@@ -417,6 +435,7 @@ fn are_json_equals(left: &str, right: &str) -> Result<bool> {
                 }
             }
         }
+        bail!("Missing JSON value")
     }
 
     Ok(json_to_node(left)? == json_to_node(right)?)

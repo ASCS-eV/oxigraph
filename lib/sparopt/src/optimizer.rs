@@ -1,11 +1,12 @@
 use crate::algebra::{
     Expression, JoinAlgorithm, LeftJoinAlgorithm, MinusAlgorithm, QueryExpression,
 };
+use crate::statistics::{NoStatistics, Statistics};
 use crate::type_inference::{
     VariableType, VariableTypes, infer_expression_type, infer_query_expression_types,
 };
-use oxrdf::Variable;
 use oxrdf::vocab::rdf;
+use oxrdf::{GraphName, Term, Variable};
 use spargebra::algebra::PropertyPathExpression;
 use spargebra::term::{NamedNodePattern, TermPattern};
 use spargebra::vocab::sparql;
@@ -15,10 +16,26 @@ pub struct Optimizer;
 
 impl Optimizer {
     pub fn optimize_query_expression(query_expression: QueryExpression) -> QueryExpression {
+        Self::optimize(query_expression, &NoStatistics)
+    }
+
+    /// Optimizes the query expression, using the statistics of the queried dataset to estimate cardinalities.
+    pub fn optimize_query_expression_with(
+        query_expression: QueryExpression,
+        statistics: &(impl Statistics + ?Sized),
+    ) -> QueryExpression {
+        Self::optimize(query_expression, statistics)
+    }
+
+    fn optimize(
+        query_expression: QueryExpression,
+        statistics: &(impl Statistics + ?Sized),
+    ) -> QueryExpression {
         let input_types = VariableTypes::default();
         let query_expression = Self::normalize_pattern(query_expression, &input_types);
         let query_expression = Self::push_graph(query_expression, None, &input_types);
-        let query_expression = Self::reorder_joins(query_expression, &input_types, true);
+        let query_expression =
+            JoinReorderer { statistics }.reorder_joins(query_expression, &input_types, true);
         Self::push_filters(query_expression, Vec::new(), &input_types)
     }
 
@@ -814,8 +831,15 @@ impl Optimizer {
             ),
         }
     }
+}
 
+struct JoinReorderer<'a, S: ?Sized> {
+    statistics: &'a S,
+}
+
+impl<S: Statistics + ?Sized> JoinReorderer<'_, S> {
     fn reorder_joins(
+        &self,
         query_expression: QueryExpression,
         input_types: &VariableTypes,
         replan_for_loop_join_right: bool,
@@ -841,7 +865,7 @@ impl Optimizer {
                                     || has_for_loop_join_candidate(&e)))
                             .then(|| e.clone()),
                         );
-                        to_reorder.push(Self::reorder_joins(e, input_types, false));
+                        to_reorder.push(self.reorder_joins(e, input_types, false));
                     }
                 }
 
@@ -860,62 +884,81 @@ impl Optimizer {
                     .enumerate()
                     .filter(|(_, v)| **v)
                     .map(|(i, _)| i)
-                    .min_by_key(|i| estimate_query_expression_size(&to_reorder[*i], input_types))
+                    .min_by_key(|i| {
+                        estimate_query_expression_size(
+                            &to_reorder[*i],
+                            input_types,
+                            self.statistics,
+                        )
+                    })
                 {
                     not_yet_reordered_ids[next_entry_id] = false; // It's now done
-                    let mut output = Self::plan_join_operand(
+                    let mut output = self.plan_join_operand(
                         to_reorder[next_entry_id].clone(),
                         not_reordered[next_entry_id].take(),
                         input_types,
                     );
                     let mut output_types = to_reorder_types[next_entry_id].clone();
-                    // We look for an other child to join with that does not blow up the join cost
-                    while let Some(next_id) = not_yet_reordered_ids
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| **v)
-                        .map(|(i, _)| i)
-                        .filter(|i| {
-                            has_common_variables(&output_types, &to_reorder_types[*i], input_types)
-                        })
-                        .min_by_key(|i| {
-                            // Estimation of the join cost
-                            if cfg!(feature = "sep-0006")
-                                && is_fit_for_for_loop_join(
-                                    &to_reorder[*i],
-                                    input_types,
+                    loop {
+                        let mut candidates = not_yet_reordered_ids
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, v)| **v)
+                            .map(|(i, _)| i)
+                            .filter(|i| {
+                                has_common_variables(
                                     &output_types,
-                                )
-                            {
-                                estimate_lateral_cost(
-                                    &output,
-                                    &output_types,
-                                    &to_reorder[*i],
+                                    &to_reorder_types[*i],
                                     input_types,
                                 )
-                            } else {
-                                estimate_join_cost(
-                                    &output,
-                                    &to_reorder[*i],
-                                    &JoinAlgorithm::HashBuildLeftProbeRight {
-                                        keys: join_key_variables(
-                                            &output_types,
-                                            &to_reorder_types[*i],
-                                            input_types,
-                                        ),
-                                    },
-                                    input_types,
-                                )
-                            }
-                        })
-                    {
+                            })
+                            .peekable();
+                        // A finished component needs no further size estimate.
+                        if candidates.peek().is_none() {
+                            break;
+                        }
+                        let output_size =
+                            estimate_query_expression_size(&output, input_types, self.statistics);
+                        let next_id = candidates
+                            .min_by_key(|i| {
+                                // Estimation of the join cost
+                                if cfg!(feature = "sep-0006")
+                                    && is_fit_for_for_loop_join(
+                                        &to_reorder[*i],
+                                        input_types,
+                                        &output_types,
+                                    )
+                                {
+                                    estimate_lateral_cost(
+                                        output_size,
+                                        &output_types,
+                                        &to_reorder[*i],
+                                        self.statistics,
+                                    )
+                                } else {
+                                    estimate_join_cost(
+                                        output_size,
+                                        &to_reorder[*i],
+                                        &JoinAlgorithm::HashBuildLeftProbeRight {
+                                            keys: join_key_variables(
+                                                &output_types,
+                                                &to_reorder_types[*i],
+                                                input_types,
+                                            ),
+                                        },
+                                        input_types,
+                                        self.statistics,
+                                    )
+                                }
+                            })
+                            .unwrap();
                         not_yet_reordered_ids[next_id] = false; // It's now done
                         let next = to_reorder[next_id].clone();
                         #[cfg(feature = "sep-0006")]
                         {
                             output = if is_fit_for_for_loop_join(&next, input_types, &output_types)
                             {
-                                let next = Self::plan_for_loop_join_right(
+                                let next = self.plan_for_loop_join_right(
                                     next,
                                     not_reordered[next_id].take(),
                                     input_types,
@@ -925,7 +968,7 @@ impl Optimizer {
                             } else {
                                 QueryExpression::join(
                                     output,
-                                    Self::plan_join_operand(
+                                    self.plan_join_operand(
                                         next,
                                         not_reordered[next_id].take(),
                                         input_types,
@@ -966,8 +1009,8 @@ impl Optimizer {
                             &infer_query_expression_types(&right, input_types.clone()),
                             input_types,
                         );
-                        if estimate_query_expression_size(&left, input_types)
-                            <= estimate_query_expression_size(&right, input_types)
+                        if estimate_query_expression_size(&left, input_types, self.statistics)
+                            <= estimate_query_expression_size(&right, input_types, self.statistics)
                         {
                             QueryExpression::join(
                                 left,
@@ -988,8 +1031,8 @@ impl Optimizer {
             QueryExpression::Lateral { left, right } => {
                 let left_types = infer_query_expression_types(&left, input_types.clone());
                 QueryExpression::lateral(
-                    Self::reorder_joins(*left, input_types, replan_for_loop_join_right),
-                    Self::reorder_joins(*right, &left_types, replan_for_loop_join_right),
+                    self.reorder_joins(*left, input_types, replan_for_loop_join_right),
+                    self.reorder_joins(*right, &left_types, replan_for_loop_join_right),
                 )
             }
             QueryExpression::LeftJoin {
@@ -998,25 +1041,32 @@ impl Optimizer {
                 expression,
                 ..
             } => {
-                let left = Self::reorder_joins(*left, input_types, replan_for_loop_join_right);
+                let left = self.reorder_joins(*left, input_types, replan_for_loop_join_right);
                 let left_types = infer_query_expression_types(&left, input_types.clone());
                 #[cfg(feature = "sep-0006")]
                 {
                     let initial_right_types =
                         infer_query_expression_types(&right, input_types.clone());
                     if has_common_variables(&left_types, &initial_right_types, input_types) {
-                        let lateral_cost = estimate_query_expression_size(&left, input_types)
-                            .saturating_mul(estimate_query_expression_size(&right, &left_types));
+                        let left_size =
+                            estimate_query_expression_size(&left, input_types, self.statistics);
+                        let lateral_cost = left_size.saturating_mul(
+                            estimate_query_expression_size(&right, &left_types, self.statistics),
+                        );
                         let keys =
                             join_key_variables(&left_types, &initial_right_types, input_types);
-                        let join_cost = estimate_query_expression_size(&left, input_types)
-                            .saturating_mul(estimate_query_expression_size(&right, input_types))
+                        let join_cost = left_size
+                            .saturating_mul(estimate_query_expression_size(
+                                &right,
+                                input_types,
+                                self.statistics,
+                            ))
                             .saturating_div(
                                 1_000_u64.saturating_pow(keys.len().try_into().unwrap()),
                             );
 
                         if lateral_cost <= join_cost.saturating_mul(100) {
-                            let right_for_lateral = Self::reorder_joins(
+                            let right_for_lateral = self.reorder_joins(
                                 (*right).clone(),
                                 &left_types,
                                 replan_for_loop_join_right,
@@ -1041,7 +1091,7 @@ impl Optimizer {
                         }
                     }
                 }
-                let right = Self::reorder_joins(*right, input_types, replan_for_loop_join_right);
+                let right = self.reorder_joins(*right, input_types, replan_for_loop_join_right);
                 let right_types = infer_query_expression_types(&right, input_types.clone());
                 QueryExpression::left_join(
                     left,
@@ -1053,9 +1103,9 @@ impl Optimizer {
                 )
             }
             QueryExpression::Minus { left, right, .. } => {
-                let left = Self::reorder_joins(*left, input_types, replan_for_loop_join_right);
+                let left = self.reorder_joins(*left, input_types, replan_for_loop_join_right);
                 let left_types = infer_query_expression_types(&left, input_types.clone());
-                let right = Self::reorder_joins(*right, input_types, replan_for_loop_join_right);
+                let right = self.reorder_joins(*right, input_types, replan_for_loop_join_right);
                 let right_types = infer_query_expression_types(&right, input_types.clone());
                 QueryExpression::minus(
                     left,
@@ -1066,7 +1116,7 @@ impl Optimizer {
                 )
             }
             QueryExpression::Graph { graph_name, inner } => QueryExpression::graph(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 graph_name,
             ),
             QueryExpression::Extend {
@@ -1074,44 +1124,44 @@ impl Optimizer {
                 expression,
                 variable,
             } => QueryExpression::extend(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 variable,
                 expression,
             ),
             QueryExpression::Filter { inner, expression } => QueryExpression::filter(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 expression,
             ),
             QueryExpression::Union { inner } => QueryExpression::union_all(
                 inner
                     .into_iter()
-                    .map(|c| Self::reorder_joins(c, input_types, replan_for_loop_join_right)),
+                    .map(|c| self.reorder_joins(c, input_types, replan_for_loop_join_right)),
             ),
             QueryExpression::Slice {
                 inner,
                 offset,
                 limit,
             } => QueryExpression::slice(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 offset,
                 limit,
             ),
-            QueryExpression::Distinct { inner } => QueryExpression::distinct(Self::reorder_joins(
+            QueryExpression::Distinct { inner } => QueryExpression::distinct(self.reorder_joins(
                 *inner,
                 input_types,
                 replan_for_loop_join_right,
             )),
-            QueryExpression::Reduced { inner } => QueryExpression::reduced(Self::reorder_joins(
+            QueryExpression::Reduced { inner } => QueryExpression::reduced(self.reorder_joins(
                 *inner,
                 input_types,
                 replan_for_loop_join_right,
             )),
             QueryExpression::Project { inner, variables } => QueryExpression::project(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 variables,
             ),
             QueryExpression::OrderBy { inner, expression } => QueryExpression::order_by(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 expression,
             ),
             QueryExpression::Service { .. } => {
@@ -1123,7 +1173,7 @@ impl Optimizer {
                 variables,
                 aggregates,
             } => QueryExpression::group(
-                Self::reorder_joins(*inner, input_types, replan_for_loop_join_right),
+                self.reorder_joins(*inner, input_types, replan_for_loop_join_right),
                 variables,
                 aggregates,
             ),
@@ -1131,13 +1181,14 @@ impl Optimizer {
     }
 
     fn plan_join_operand(
+        &self,
         planned: QueryExpression,
         not_reordered: Option<QueryExpression>,
         input_types: &VariableTypes,
     ) -> QueryExpression {
         match not_reordered {
             Some(not_reordered) if has_for_loop_join_candidate(&not_reordered) => {
-                Self::reorder_joins(not_reordered, input_types, true)
+                self.reorder_joins(not_reordered, input_types, true)
             }
             _ => planned,
         }
@@ -1145,13 +1196,14 @@ impl Optimizer {
 
     #[cfg(feature = "sep-0006")]
     fn plan_for_loop_join_right(
+        &self,
         planned: QueryExpression,
         not_reordered: Option<QueryExpression>,
         input_types: &VariableTypes,
         left_types: &VariableTypes,
     ) -> QueryExpression {
         if let Some(not_reordered) = not_reordered {
-            let replanned = Self::reorder_joins(not_reordered, left_types, true);
+            let replanned = self.reorder_joins(not_reordered, left_types, true);
             if is_fit_for_for_loop_join(&replanned, input_types, left_types) {
                 return replanned;
             }
@@ -1407,6 +1459,7 @@ fn join_key_variables(
 fn estimate_query_expression_size(
     expression: &QueryExpression,
     input_types: &VariableTypes,
+    statistics: &(impl Statistics + ?Sized),
 ) -> u64 {
     match expression {
         QueryExpression::Values { bindings, .. } => bindings.len().try_into().unwrap(),
@@ -1414,8 +1467,18 @@ fn estimate_query_expression_size(
             subject,
             predicate,
             object,
-            ..
+            graph_name,
         } => {
+            if let Some(size) = estimate_quad_pattern_size_from_statistics(
+                subject,
+                predicate,
+                object,
+                graph_name.as_ref(),
+                input_types,
+                statistics,
+            ) {
+                return size;
+            }
             let mut size = estimate_triple_pattern_size(
                 is_term_pattern_bound(subject, input_types),
                 is_named_node_pattern_bound(predicate, input_types),
@@ -1424,6 +1487,11 @@ fn estimate_query_expression_size(
             if let NamedNodePattern::NamedNode(predicate) = predicate {
                 if *predicate == rdf::TYPE {
                     size = size.saturating_add(1);
+                }
+            }
+            if let Some(graph_name) = graph_name {
+                if !is_named_node_pattern_bound(graph_name, input_types) {
+                    size = size.saturating_mul(100);
                 }
             }
             size
@@ -1444,13 +1512,23 @@ fn estimate_query_expression_size(
             } else {
                 100
             })
-            .saturating_mul(estimate_query_expression_size(inner, input_types))
+            .saturating_mul(estimate_query_expression_size(
+                inner,
+                input_types,
+                statistics,
+            ))
         }
         QueryExpression::Join {
             left,
             right,
             algorithm,
-        } => estimate_join_cost(left, right, algorithm, input_types),
+        } => estimate_join_cost(
+            estimate_query_expression_size(left, input_types, statistics),
+            right,
+            algorithm,
+            input_types,
+            statistics,
+        ),
         QueryExpression::LeftJoin {
             left,
             right,
@@ -1458,13 +1536,14 @@ fn estimate_query_expression_size(
             ..
         } => match algorithm {
             LeftJoinAlgorithm::HashBuildRightProbeLeft { keys } => {
-                let left_size = estimate_query_expression_size(left, input_types);
+                let left_size = estimate_query_expression_size(left, input_types, statistics);
                 max(
                     left_size,
                     left_size
                         .saturating_mul(estimate_query_expression_size(
                             right,
                             &infer_query_expression_types(right, input_types.clone()),
+                            statistics,
                         ))
                         .saturating_div(1_000_u64.saturating_pow(keys.len().try_into().unwrap())),
                 )
@@ -1472,32 +1551,37 @@ fn estimate_query_expression_size(
         },
         #[cfg(feature = "sep-0006")]
         QueryExpression::Lateral { left, right } => estimate_lateral_cost(
-            left,
+            estimate_query_expression_size(left, input_types, statistics),
             &infer_query_expression_types(left, input_types.clone()),
             right,
-            input_types,
+            statistics,
         ),
         QueryExpression::Union { inner } => inner
             .iter()
-            .map(|inner| estimate_query_expression_size(inner, input_types))
+            .map(|inner| estimate_query_expression_size(inner, input_types, statistics))
             .fold(0, u64::saturating_add),
-        QueryExpression::Minus { left, .. } => estimate_query_expression_size(left, input_types),
+        QueryExpression::Minus { left, .. } => {
+            estimate_query_expression_size(left, input_types, statistics)
+        }
         QueryExpression::Filter { inner, .. }
         | QueryExpression::Extend { inner, .. }
         | QueryExpression::OrderBy { inner, .. }
         | QueryExpression::Project { inner, .. }
         | QueryExpression::Distinct { inner, .. }
         | QueryExpression::Reduced { inner, .. }
-        | QueryExpression::Group { inner, .. }
-        | QueryExpression::Service { inner, .. } => {
-            estimate_query_expression_size(inner, input_types)
+        | QueryExpression::Group { inner, .. } => {
+            estimate_query_expression_size(inner, input_types, statistics)
+        }
+        QueryExpression::Service { inner, .. } => {
+            estimate_query_expression_size(inner, input_types, &NoStatistics)
         }
         QueryExpression::Slice {
             inner,
             offset,
             limit,
         } => {
-            let inner = estimate_query_expression_size(inner, input_types).saturating_sub(*offset);
+            let inner = estimate_query_expression_size(inner, input_types, statistics)
+                .saturating_sub(*offset);
             if let Some(limit) = limit {
                 min(inner, *limit)
             } else {
@@ -1508,28 +1592,100 @@ fn estimate_query_expression_size(
 }
 
 fn estimate_join_cost(
-    left: &QueryExpression,
+    left_size: u64,
     right: &QueryExpression,
     algorithm: &JoinAlgorithm,
     input_types: &VariableTypes,
+    statistics: &(impl Statistics + ?Sized),
 ) -> u64 {
     match algorithm {
-        JoinAlgorithm::HashBuildLeftProbeRight { keys } => {
-            estimate_query_expression_size(left, input_types)
-                .saturating_mul(estimate_query_expression_size(right, input_types))
-                .saturating_div(1_000_u64.saturating_pow(keys.len().try_into().unwrap()))
-        }
+        JoinAlgorithm::HashBuildLeftProbeRight { keys } => left_size
+            .saturating_mul(estimate_query_expression_size(
+                right,
+                input_types,
+                statistics,
+            ))
+            .saturating_div(1_000_u64.saturating_pow(keys.len().try_into().unwrap())),
     }
 }
 
 fn estimate_lateral_cost(
-    left: &QueryExpression,
+    left_size: u64,
     left_types: &VariableTypes,
     right: &QueryExpression,
-    input_types: &VariableTypes,
+    statistics: &(impl Statistics + ?Sized),
 ) -> u64 {
-    estimate_query_expression_size(left, input_types)
-        .saturating_mul(estimate_query_expression_size(right, left_types))
+    left_size.saturating_mul(estimate_query_expression_size(
+        right, left_types, statistics,
+    ))
+}
+
+fn estimate_quad_pattern_size_from_statistics(
+    subject: &TermPattern,
+    predicate: &NamedNodePattern,
+    object: &TermPattern,
+    graph_name: Option<&NamedNodePattern>,
+    input_types: &VariableTypes,
+    statistics: &(impl Statistics + ?Sized),
+) -> Option<u64> {
+    let subject_constant = term_pattern_constant(subject);
+    let predicate_constant = if let NamedNodePattern::NamedNode(predicate) = predicate {
+        Some(predicate)
+    } else {
+        None
+    };
+    let object_constant = term_pattern_constant(object);
+    let graph_name_constant = match graph_name {
+        None => Some(GraphName::DefaultGraph),
+        Some(NamedNodePattern::NamedNode(graph_name)) => Some(graph_name.clone().into()),
+        Some(NamedNodePattern::Variable(_)) => None,
+    };
+    let mut size = statistics
+        .quad_count(
+            subject_constant.as_ref(),
+            predicate_constant,
+            object_constant.as_ref(),
+            graph_name_constant.as_ref(),
+        )
+        .value()?;
+    if matches!(graph_name, Some(NamedNodePattern::Variable(v)) if !input_types.get(v).undef) {
+        size = size.div_ceil(statistics.named_graph_count().value()?.max(1));
+    }
+    if matches!(predicate, NamedNodePattern::Variable(v) if !input_types.get(v).undef) {
+        size = size.div_ceil(
+            statistics
+                .distinct_predicate_count(graph_name_constant.as_ref())
+                .value()?
+                .max(1),
+        );
+    }
+    if subject_constant.is_none() && is_term_pattern_bound(subject, input_types) {
+        size = size.div_ceil(
+            statistics
+                .distinct_subject_count(predicate_constant, graph_name_constant.as_ref())
+                .value()?
+                .max(1),
+        );
+    }
+    if object_constant.is_none() && is_term_pattern_bound(object, input_types) {
+        size = size.div_ceil(
+            statistics
+                .distinct_object_count(predicate_constant, graph_name_constant.as_ref())
+                .value()?
+                .max(1),
+        );
+    }
+    Some(size.max(1))
+}
+
+fn term_pattern_constant(pattern: &TermPattern) -> Option<Term> {
+    match pattern {
+        TermPattern::NamedNode(term) => Some(term.clone().into()),
+        TermPattern::Literal(term) => Some(term.clone().into()),
+        TermPattern::Variable(_) => None,
+        #[cfg(feature = "sparql-12")]
+        TermPattern::Triple(_) => None,
+    }
 }
 
 fn estimate_triple_pattern_size(
@@ -1648,6 +1804,7 @@ fn does_contain_exists(expression: &Expression) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxrdf::NamedNode;
 
     fn estimate_slice_size(offset: u64, limit: Option<u64>) -> u64 {
         estimate_query_expression_size(
@@ -1657,6 +1814,7 @@ mod tests {
                 limit,
             ),
             &VariableTypes::default(),
+            &NoStatistics,
         )
     }
 
@@ -1665,5 +1823,91 @@ mod tests {
         assert_eq!(estimate_slice_size(2, Some(1)), 1);
         assert_eq!(estimate_slice_size(6, Some(1)), 0);
         assert_eq!(estimate_slice_size(2, None), 3);
+    }
+
+    #[test]
+    fn quad_pattern_size_accounts_for_graph_variable_binding() {
+        let graph = Variable::new_unchecked("g");
+        let quad_with_var_graph = QueryExpression::QuadPattern {
+            subject: TermPattern::Variable(Variable::new_unchecked("s")),
+            predicate: NamedNodePattern::Variable(Variable::new_unchecked("p")),
+            object: TermPattern::Variable(Variable::new_unchecked("o")),
+            graph_name: Some(NamedNodePattern::Variable(graph.clone())),
+        };
+        let quad_default_graph = QueryExpression::QuadPattern {
+            subject: TermPattern::Variable(Variable::new_unchecked("s")),
+            predicate: NamedNodePattern::Variable(Variable::new_unchecked("p")),
+            object: TermPattern::Variable(Variable::new_unchecked("o")),
+            graph_name: None,
+        };
+        let quad_named_graph = QueryExpression::QuadPattern {
+            subject: TermPattern::Variable(Variable::new_unchecked("s")),
+            predicate: NamedNodePattern::Variable(Variable::new_unchecked("p")),
+            object: TermPattern::Variable(Variable::new_unchecked("o")),
+            graph_name: Some(NamedNodePattern::NamedNode(NamedNode::new_unchecked(
+                "urn:g:0",
+            ))),
+        };
+
+        let unbound_types = VariableTypes::default();
+        let bound_types = infer_query_expression_types(
+            &QueryExpression::extend(
+                QueryExpression::empty_singleton(),
+                graph,
+                NamedNode::new_unchecked("urn:g:0").into(),
+            ),
+            VariableTypes::default(),
+        );
+
+        let unbound_size =
+            estimate_query_expression_size(&quad_with_var_graph, &unbound_types, &NoStatistics);
+        let bound_size =
+            estimate_query_expression_size(&quad_with_var_graph, &bound_types, &NoStatistics);
+        assert_eq!(unbound_size, bound_size * 100);
+        assert_eq!(
+            estimate_query_expression_size(&quad_default_graph, &unbound_types, &NoStatistics),
+            bound_size
+        );
+        assert_eq!(
+            estimate_query_expression_size(&quad_named_graph, &unbound_types, &NoStatistics),
+            bound_size
+        );
+    }
+
+    #[cfg(feature = "sep-0006")]
+    #[test]
+    fn optional_with_bound_graph_optimizes_to_lateral() {
+        use spargebra::{Query, SparqlParser};
+
+        let optimize = |sparql: &str| {
+            let Query::Select(query) = SparqlParser::new().parse_query(sparql).unwrap() else {
+                unreachable!()
+            };
+            let optimized = Optimizer::optimize_query_expression((&query.expression).into());
+            if let QueryExpression::Project { inner, .. } = optimized {
+                *inner
+            } else {
+                optimized
+            }
+        };
+
+        for sparql in [
+            "SELECT * WHERE { BIND(<urn:g:0> AS ?g) OPTIONAL { GRAPH ?g { ?s ?p ?o } } }",
+            "SELECT * WHERE { VALUES ?g { <urn:g:0> } OPTIONAL { GRAPH ?g { ?s ?p ?o } } }",
+            "SELECT * WHERE { BIND(<urn:g:0> AS ?g) OPTIONAL { GRAPH ?g { ?s ?p ?o . ?s <urn:q> ?o2 } } }",
+        ] {
+            let optimized = optimize(sparql);
+            assert!(
+                matches!(optimized, QueryExpression::Lateral { .. }),
+                "expected Lateral for query: {sparql}, got: {optimized:?}"
+            );
+        }
+
+        let unbound_graph = "SELECT * WHERE { ?a <urn:p> ?b OPTIONAL { GRAPH ?g { ?s ?p ?o } } }";
+        let optimized = optimize(unbound_graph);
+        assert!(
+            matches!(optimized, QueryExpression::LeftJoin { .. }),
+            "expected LeftJoin for unbound graph query, got: {optimized:?}"
+        );
     }
 }

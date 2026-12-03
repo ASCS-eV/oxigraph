@@ -1,8 +1,8 @@
-use crate::model::{
-    PyBlankNode, PyGraphNameRef, PyNamedNodeRef, PyNamedOrBlankNodeRef, PyQuad, PyTermRef,
+use crate::model::{PyBlankNode, PyGraphName, PyNamedNode, PyNamedOrBlankNode, PyQuad, PyTerm};
+use oxigraph::model::{Dataset, Quad};
+use oxrdfcanon::{
+    CanonicalizationAlgorithm, CanonicalizationHashAlgorithm, CanonicalizationProcessor,
 };
-use oxigraph::model::Quad;
-use oxigraph::model::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm, Dataset};
 use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use std::collections::HashMap;
@@ -51,12 +51,11 @@ impl PyDataset {
     /// >>> store = Dataset([Quad(NamedNode('http://example.com'), NamedNode('http://example.com/p'), Literal('1'), NamedNode('http://example.com/g'))])
     /// >>> list(store.quads_for_subject(NamedNode('http://example.com')))
     /// [<Quad subject=<NamedNode value=http://example.com> predicate=<NamedNode value=http://example.com/p> object=<Literal value=1 datatype=<NamedNode value=http://www.w3.org/2001/XMLSchema#string>> graph_name=<NamedNode value=http://example.com/g>>]
-    #[expect(clippy::needless_pass_by_value)]
-    fn quads_for_subject(&self, subject: PyNamedOrBlankNodeRef<'_>) -> QuadIter {
+    fn quads_for_subject(&self, subject: PyNamedOrBlankNode) -> QuadIter {
         QuadIter {
             inner: self
                 .inner
-                .quads_for_subject(&subject)
+                .quads_for_subject(&subject.into())
                 .collect::<Vec<_>>()
                 .into_iter(),
         }
@@ -72,12 +71,11 @@ impl PyDataset {
     /// >>> store = Dataset([Quad(NamedNode('http://example.com'), NamedNode('http://example.com/p'), Literal('1'), NamedNode('http://example.com/g'))])
     /// >>> list(store.quads_for_predicate(NamedNode('http://example.com/p')))
     /// [<Quad subject=<NamedNode value=http://example.com> predicate=<NamedNode value=http://example.com/p> object=<Literal value=1 datatype=<NamedNode value=http://www.w3.org/2001/XMLSchema#string>> graph_name=<NamedNode value=http://example.com/g>>]
-    #[expect(clippy::needless_pass_by_value)]
-    fn quads_for_predicate(&self, predicate: PyNamedNodeRef<'_>) -> QuadIter {
+    fn quads_for_predicate(&self, predicate: PyNamedNode) -> QuadIter {
         QuadIter {
             inner: self
                 .inner
-                .quads_for_predicate(&predicate)
+                .quads_for_predicate(&predicate.into())
                 .collect::<Vec<_>>()
                 .into_iter(),
         }
@@ -93,12 +91,11 @@ impl PyDataset {
     /// >>> store = Dataset([Quad(NamedNode('http://example.com'), NamedNode('http://example.com/p'), Literal('1'), NamedNode('http://example.com/g'))])
     /// >>> list(store.quads_for_object(Literal('1')))
     /// [<Quad subject=<NamedNode value=http://example.com> predicate=<NamedNode value=http://example.com/p> object=<Literal value=1 datatype=<NamedNode value=http://www.w3.org/2001/XMLSchema#string>> graph_name=<NamedNode value=http://example.com/g>>]
-    #[expect(clippy::needless_pass_by_value)]
-    fn quads_for_object(&self, object: PyTermRef<'_>) -> QuadIter {
+    fn quads_for_object(&self, object: PyTerm) -> QuadIter {
         QuadIter {
             inner: self
                 .inner
-                .quads_for_object(&object)
+                .quads_for_object(&object.into())
                 .collect::<Vec<_>>()
                 .into_iter(),
         }
@@ -114,12 +111,11 @@ impl PyDataset {
     /// >>> store = Dataset([Quad(NamedNode('http://example.com'), NamedNode('http://example.com/p'), Literal('1'), NamedNode('http://example.com/g'))])
     /// >>> list(store.quads_for_graph_name(NamedNode('http://example.com/g')))
     /// [<Quad subject=<NamedNode value=http://example.com> predicate=<NamedNode value=http://example.com/p> object=<Literal value=1 datatype=<NamedNode value=http://www.w3.org/2001/XMLSchema#string>> graph_name=<NamedNode value=http://example.com/g>>]
-    #[expect(clippy::needless_pass_by_value)]
-    fn quads_for_graph_name(&self, graph_name: PyGraphNameRef<'_>) -> QuadIter {
+    fn quads_for_graph_name(&self, graph_name: PyGraphName) -> QuadIter {
         QuadIter {
             inner: self
                 .inner
-                .quads_for_graph_name(&graph_name)
+                .quads_for_graph_name(&graph_name.into())
                 .collect::<Vec<_>>()
                 .into_iter(),
         }
@@ -211,7 +207,9 @@ impl PyDataset {
     /// >>> d1 == d2
     /// True
     fn canonicalize(&mut self, algorithm: &PyCanonicalizationAlgorithm) {
-        self.inner.canonicalize(algorithm.inner)
+        self.inner = CanonicalizationProcessor::new(algorithm.inner)
+            .canonicalize_dataset(&self.inner)
+            .collect();
     }
 
     /// Returns a map between the current dataset blank node and the canonicalized blank node
@@ -230,8 +228,8 @@ impl PyDataset {
         &self,
         algorithm: &PyCanonicalizationAlgorithm,
     ) -> HashMap<PyBlankNode, PyBlankNode> {
-        self.inner
-            .canonicalize_blank_nodes(algorithm.inner)
+        let quads: Vec<_> = self.inner.iter().collect();
+        CanonicalizationProcessor::canonicalize_dataset_blank_nodes(quads.iter(), algorithm.inner)
             .into_iter()
             .map(|(k, v)| (k.into(), v.into()))
             .collect()

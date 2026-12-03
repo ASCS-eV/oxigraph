@@ -5,6 +5,7 @@ members = [
   "lib/oxigraph",
   "lib/oxjsonld",
   "lib/oxrdf",
+  "lib/oxrdfcanon",
   "lib/oxrdfio",
   "lib/oxrdfxml",
   "lib/oxsdatatypes",
@@ -51,7 +52,7 @@ geojson = ">=0.24,<2"
 getrandom = "0.4"
 hex = "0.4"
 js-sys = "0.3.98"
-json-event-parser = "0.2.3"
+json-event-parser = "0.3.0"
 libc = "0.2.155"
 logos = "0.16"
 md-5 = ">=0.10,<0.12"
@@ -88,6 +89,7 @@ wkt = "0.14"
 oxigraph = { version = "=0.6.0-dev", path = "lib/oxigraph", default-features = false }
 oxjsonld = { version = "=0.3.0-dev", path = "lib/oxjsonld" }
 oxrdf = { version = "=0.4.0-dev", path = "lib/oxrdf" }
+oxrdfcanon = { version = "=0.1.0-dev", path = "lib/oxrdfcanon" }
 oxrdfio = { version = "=0.3.0-dev", path = "lib/oxrdfio" }
 oxrdfxml = { version = "=0.3.0-dev", path = "lib/oxrdfxml" }
 oxrocksdb-sys = { version = "=0.6.0-dev", path = "./oxrocksdb-sys" }
